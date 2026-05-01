@@ -1,0 +1,7 @@
+aiogram>=3.4,<4
+python-dotenv
+openai
+aiohttp>=3.9,<4
+motor
+dnspython
+pymupdf
