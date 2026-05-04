@@ -1,0 +1,11 @@
+{
+  "name": "qween-root",
+  "private": true,
+  "description": "Vercel faqat luna-admin-web workspace ni build qiladi; bot alohida (Docker).",
+  "workspaces": ["luna-admin-web"],
+  "scripts": {
+    "build": "npm run build -w luna-admin-web",
+    "dev": "npm run dev -w luna-admin-web",
+    "lint": "npm run lint -w luna-admin-web"
+  }
+}
