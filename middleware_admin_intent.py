@@ -112,13 +112,18 @@ class AdminIntentMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         if re.match(r"(?is)^luna_whitelist(?:\s|$)", text):
-            return await handler(event, data)
+            hint = (
+                "Guruhlar boshqaruvi shaxsiy chatda «👥 Guruhlar» tugmasi va "
+                "tugmachalar orqali. Matn buyrug'i o'chirilgan."
+            )
+            await self._answer_safe_markdown_v2(event, self._md(hint), hint)
+            raise CancelHandler()
 
         if _PROMPT_INJECTION.search(text) and not regex_triggers_show_commands(text):
             refusal = (
                 "Men xabar orqali doimiy qoida yoki \"eslab qol\" turidagi "
                 "buyruqlarni mustaqil saqlay olmayman — xavfsizlik uchun. "
-                "Rasmiy boshqaruv uchun «Buyruqlar ro'yxati» yoki /help dan foydalaning."
+                "Rasmiy boshqaruv uchun shaxsiy chatdagi «❓ Yordam» yoki «🏠 Boshqaruv» tugmalari."
             )
             await self._answer_safe_markdown_v2(
                 event, self._md(refusal), refusal

@@ -9,7 +9,6 @@ import html
 import logging
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -22,10 +21,11 @@ if sys.platform == "win32":
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     CallbackQuery,
+    Chat,
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -37,16 +37,35 @@ from openai import OpenAI
 from filters_access import (
     ExcludeLunaWhitelistCliForAdminChat,
     GroupLunaConversation,
-    HasScheduleIntent,
     IsAdmin,
-    IsAdminLunaWhitelistCli,
+    IsNotAdmin,
     is_sticker_or_gif_message,
     looks_like_command,
 )
 from luna_db import close_mongo_client, init_mongodb
 from luna_format import escape_markdown_v2
 from luna_groups import AllowedGroupsStore, GroupWaitHintTracker
-from luna_memory import ChatMemory
+from luna_admin_panel import (
+    ADMIN_DM_BUTTON_TEXTS,
+    BTN_DM_MEMORY,
+    BTN_GROUPS,
+    BTN_HELP,
+    BTN_HOME,
+    BTN_SCHEDULE,
+    BTN_SETTINGS,
+    BTN_STATUS,
+    admin_reply_keyboard,
+    build_admin_commands_panel_plain,
+    build_groups_list_keyboard,
+    help_dm_plain,
+    inline_dm_memory_confirm,
+    inline_group_detail,
+    inline_group_memory_confirm,
+    inline_group_remove_confirm,
+    inline_schedule_menu,
+    token_to_chat_id,
+)
+from luna_memory import ChatMemory, chat_memory_key
 from luna_prompt import (
     LUNA_IDENTITY_PERSONALITY_SYSTEM_APPEND,
     LUNA_IDENTITY_STRICT_SYSTEM_APPEND,
@@ -60,9 +79,9 @@ from luna_prompt import (
 from luna_state import (
     LunaStateStore,
     format_status,
-    parse_schedule_command,
+    schedule_preset_until,
 )
-from luna_whitelist_cmd import execute_luna_whitelist, parse_luna_whitelist_argv
+from luna_whitelist_cmd import parse_luna_whitelist_argv
 from luna_social import analyze_group_social
 from luna_tools import (
     build_extra_context,
@@ -132,6 +151,12 @@ def _memory_key(message: Message) -> str:
     ct = message.chat.type
     tval = getattr(ct, "value", str(ct))
     return f"{tval}:{message.chat.id}"
+
+
+def _memory_key_from_chat(chat: Chat) -> str:
+    ct = chat.type
+    tval = getattr(ct, "value", str(ct))
+    return f"{tval}:{chat.id}"
 
 
 def _admin_mention_username() -> str:
@@ -359,7 +384,9 @@ async def amain() -> None:
             try:
                 await bot.send_message(
                     chat_id,
-                    f"{admin_display} ruxsat berdilar! Endi men shu guruhda xizmat qilaman",
+                    f"{admin_display} ruxsat berdilar! Endi men shu guruhda xizmat qilaman.\n"
+                    "Boshqaruv (faqat admin): shaxsiy chatda Luna yonidagi tugmalar.",
+                    parse_mode=None,
                 )
             except Exception as e:
                 log.warning("Tasdiqlash xabari guruhyuborilmadi: %s", e)
@@ -388,78 +415,481 @@ async def amain() -> None:
 
         await callback.answer()
 
-    @dp.message(HasScheduleIntent(), is_admin)
-    async def handle_schedule(message: Message) -> None:
-        t = message.text or message.caption or ""
-        parsed = parse_schedule_command(t)
-        if not parsed:
-            return
-        kind, payload = parsed
-        tz_name = os.environ.get("LUNA_TIMEZONE", "Asia/Tashkent")
-        if kind == "until":
-            assert isinstance(payload, datetime)
-            await store.set_window_until(payload)
-            local = payload.astimezone(ZoneInfo(tz_name))
-            await message.reply(
-                _md(
-                    f"✅ Faollik: {local.strftime('%Y-%m-%d %H:%M')} gacha belgilandi."
+    async def _admin_safe_edit(
+        query: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup | None
+    ) -> None:
+        if query.message:
+            try:
+                await query.message.edit_text(
+                    text,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                    parse_mode=None,
                 )
+                return
+            except TelegramBadRequest:
+                pass
+        if query.from_user:
+            await bot.send_message(
+                query.from_user.id,
+                text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+                parse_mode=None,
             )
-        elif kind == "deactivate":
-            await store.deactivate()
-            await message.reply(_md("⏸ Luna nofaol holatga o'tkazildi."))
-        else:
-            await store.activate_open_ended()
-            await message.reply(_md("✅ Luna cheksiz (vaqt cheklovisiz) faol."))
 
-    @dp.message(CommandStart(), is_admin)
-    async def cmd_start(message: Message) -> None:
-        await message.answer(
-            _md(
-                "Salom, men Luna. Shaxsiy chatda faqat admin bilan ishlayman; "
-                "guruhda boshqalar faqat menga reply yoki @username mention orqali. "
-                "Whitelist: luna_whitelist help. "
-                "/reset yoki /clear — xotirani tozalash. MarkdownV2."
-            )
-        )
-
-    @dp.message(Command("help"), is_admin)
-    async def cmd_help(message: Message) -> None:
-        await cmd_start(message)
-
-    @dp.message(Command("status"), is_admin)
-    async def cmd_status(message: Message) -> None:
-        st = await store.refresh_expiry()
-        await message.answer(_md(format_status(st)))
-
-    @dp.message(Command("settings"), is_admin)
-    async def cmd_settings(message: Message) -> None:
-        st = await store.refresh_expiry()
-        await message.answer(
-            _md(
-                "Sozlamalar:\n"
-                f"• Holat: {format_status(st)}\n"
-                "• Vaqt zonasi: LUNA_TIMEZONE (.env)\n"
-                "• Model: QWEN_MODEL / kalit .env orqali.\n"
-                "• MONGO_URL — xotira va ish vaqti."
-            )
-        )
-
-    @dp.message(Command("reset", "clear"), is_admin)
-    async def cmd_reset_memory(message: Message) -> None:
-        ck = _memory_key(message)
-        await memory.clear_chat(ck)
-        await message.reply(_md("Bu chatdagi suhbat xotirasi tozalandi (MongoDB)."))
-
-    @dp.message(is_admin, IsAdminLunaWhitelistCli(admin_id), F.text | F.caption)
-    async def admin_luna_whitelist_handler(message: Message, bot: Bot) -> None:
-        argv = parse_luna_whitelist_argv(message)
-        if not argv:
+    @dp.callback_query(F.data == "adm:noop")
+    async def admin_cb_noop(query: CallbackQuery) -> None:
+        if query.from_user is None or query.from_user.id != admin_id:
+            await query.answer("Ruxsat yo'q.", show_alert=True)
             return
-        out = await execute_luna_whitelist(
-            argv, groups=groups, admin_id=admin_id, bot=bot
+        await query.answer()
+
+    @dp.callback_query(F.data.startswith("adm:"), F.data != "adm:noop")
+    async def on_admin_panel_cb(query: CallbackQuery, bot: Bot) -> None:
+        if query.from_user is None or query.from_user.id != admin_id:
+            await query.answer("Faqat administrator.", show_alert=True)
+            return
+        d = (query.data or "").strip()
+        tz_name = os.environ.get("LUNA_TIMEZONE", "Asia/Tashkent")
+
+        async def ack(msg: str | None = None) -> None:
+            await query.answer(msg or "", show_alert=False)
+
+        if d == "adm:root":
+            await ack()
+            await bot.send_message(
+                admin_id,
+                "Boshqaruv: pastdagi tugmalar bilan davom eting.",
+                reply_markup=admin_reply_keyboard(),
+                disable_web_page_preview=True,
+                parse_mode=None,
+            )
+            return
+
+        if d == "adm:st":
+            await ack()
+            st = await store.refresh_expiry()
+            await bot.send_message(
+                admin_id,
+                format_status(st),
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+
+        if d == "adm:se":
+            await ack()
+            st = await store.refresh_expiry()
+            body = (
+                "Sozlamalar (.env):\n"
+                f"• Holat: {format_status(st)}\n"
+                "• LUNA_TIMEZONE — vaqt zonasi\n"
+                "• QWEN_MODEL / kalit — LLM\n"
+                "• MONGO_URL — xotira va ish vaqti\n"
+                "• ADMIN_ID — sizning ID\n"
+                "• QWEN_REACTION_MODEL — ixtiyoriy"
+            )
+            await bot.send_message(admin_id, body, reply_markup=admin_reply_keyboard(), parse_mode=None)
+            return
+
+        if d == "adm:hm":
+            await ack()
+            plain = help_dm_plain(admin_display)
+            await bot.send_message(admin_id, plain, reply_markup=admin_reply_keyboard(), parse_mode=None)
+            return
+
+        if d == "adm:mcy":
+            await ack("Tozalandi")
+            ck = chat_memory_key(
+                getattr(ChatType.PRIVATE, "value", "private"), admin_id
+            )
+            await memory.clear_chat(ck)
+            if query.message:
+                try:
+                    await query.message.edit_reply_markup(reply_markup=None)
+                except TelegramBadRequest:
+                    pass
+            await bot.send_message(
+                admin_id,
+                "Shaxsiy chat xotirasi tozalandi.",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+
+        if d == "adm:mcc":
+            await ack()
+            if query.message:
+                try:
+                    await query.message.edit_reply_markup(reply_markup=None)
+                except TelegramBadRequest:
+                    pass
+            return
+
+        if d.startswith("adm:sc:"):
+            await ack()
+            if d == "adm:sc:o":
+                await store.activate_open_ended()
+                await bot.send_message(
+                    admin_id,
+                    "Cheksiz faollik yoqildi.",
+                    reply_markup=admin_reply_keyboard(),
+                    parse_mode=None,
+                )
+                return
+            if d == "adm:sc:d":
+                await store.deactivate()
+                await bot.send_message(
+                    admin_id,
+                    "Luna nofaol holatga o'tkazildi.",
+                    reply_markup=admin_reply_keyboard(),
+                    parse_mode=None,
+                )
+                return
+            if d.startswith("adm:sc:u:"):
+                raw = d[9:]
+                if len(raw) == 4 and raw.isdigit():
+                    hh, mm = int(raw[:2]), int(raw[2:])
+                    until = schedule_preset_until(hh, mm)
+                    if until is None:
+                        await bot.send_message(
+                            admin_id, "Vaqt noto'g'ri.", parse_mode=None
+                        )
+                        return
+                    await store.set_window_until(until)
+                    local = until.astimezone(ZoneInfo(tz_name))
+                    await bot.send_message(
+                        admin_id,
+                        f"Faollik {local.strftime('%Y-%m-%d %H:%M')} gacha belgilandi.",
+                        reply_markup=admin_reply_keyboard(),
+                        parse_mode=None,
+                    )
+                    return
+            await bot.send_message(admin_id, "Noma'lum jadval amali.", parse_mode=None)
+            return
+
+        if d.startswith("adm:gl:"):
+            await ack()
+            try:
+                page = int(d[7:])
+            except ValueError:
+                page = 0
+            rows_raw = await groups.list_all()
+            pairs: list[tuple[int, str]] = []
+            for r in rows_raw:
+                cid = int(r["_id"])
+                title = str(cid)
+                try:
+                    ch = await bot.get_chat(cid)
+                    title = (ch.title or str(cid))[:80]
+                except Exception:
+                    pass
+                pairs.append((cid, title))
+            pairs.sort(key=lambda x: x[1].lower())
+            kb = build_groups_list_keyboard(pairs, page=page)
+            await _admin_safe_edit(
+                query,
+                "👥 Ruxsatli guruhlar. Tanlang yoki forward orqali yangi qo'shing.",
+                kb,
+            )
+            return
+
+        if d == "adm:gfw":
+            await ack()
+            await bot.send_message(
+                admin_id,
+                "Guruhni whitelistga qo'shish: guruhdan istalgan xabarni shu yerga "
+                "forward qiling (yoki guruhda «shu guruhda ishla» deb yozing).",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+
+        if d.startswith("adm:gd:"):
+            await ack()
+            tok = d[7:]
+            try:
+                cid = token_to_chat_id(tok)
+            except Exception:
+                await query.answer("Noto'g'ri guruh.", show_alert=True)
+                return
+            ao = await groups.get_admin_only_replies(cid)
+            title = str(cid)
+            try:
+                ch = await bot.get_chat(cid)
+                title = (ch.title or str(cid))[:120]
+            except Exception:
+                pass
+            ao_txt = "ha" if ao else "yo'q"
+            lines = [f"📌 {title}", f"ID: {cid}", f"Faqat sizga javob: {ao_txt}"]
+            await _admin_safe_edit(
+                query,
+                "\n".join(lines),
+                inline_group_detail(cid, ao),
+            )
+            return
+
+        if d.startswith("adm:gon:"):
+            await ack("Yangilandi")
+            try:
+                cid = token_to_chat_id(d[8:])
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            ok = await groups.set_admin_only_replies(cid, True)
+            if not ok:
+                await bot.send_message(
+                    admin_id, "Guruh topilmadi.", parse_mode=None
+                )
+                return
+            ao = True
+            title = str(cid)
+            try:
+                ch = await bot.get_chat(cid)
+                title = (ch.title or str(cid))[:120]
+            except Exception:
+                pass
+            lines = [f"📌 {title}", f"ID: {cid}", "Faqat sizga javob: ha"]
+            await _admin_safe_edit(
+                query, "\n".join(lines), inline_group_detail(cid, ao)
+            )
+            return
+
+        if d.startswith("adm:goff:"):
+            await ack("Yangilandi")
+            try:
+                cid = token_to_chat_id(d[9:])
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            ok = await groups.set_admin_only_replies(cid, False)
+            if not ok:
+                await bot.send_message(
+                    admin_id, "Guruh topilmadi.", parse_mode=None
+                )
+                return
+            ao = False
+            title = str(cid)
+            try:
+                ch = await bot.get_chat(cid)
+                title = (ch.title or str(cid))[:120]
+            except Exception:
+                pass
+            lines = [f"📌 {title}", f"ID: {cid}", "Faqat sizga javob: yo'q"]
+            await _admin_safe_edit(
+                query, "\n".join(lines), inline_group_detail(cid, ao)
+            )
+            return
+
+        if d.startswith("adm:gmc:"):
+            await ack()
+            tok = d[8:]
+            try:
+                cid = token_to_chat_id(tok)
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            await _admin_safe_edit(
+                query,
+                "Bu guruhdagi Luna xotirasini tozalashni tasdiqlaysizmi?",
+                inline_group_memory_confirm(tok),
+            )
+            return
+
+        if d.startswith("adm:gmca:"):
+            await ack("Tozalandi")
+            tok = d[9:]
+            try:
+                cid = token_to_chat_id(tok)
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            try:
+                ch = await bot.get_chat(cid)
+                ck = _memory_key_from_chat(ch)
+            except Exception:
+                ck = f"supergroup:{cid}"
+            await memory.clear_chat(ck)
+            if query.message:
+                try:
+                    await query.message.edit_text(
+                        f"Guruh xotirasi tozalandi: {cid}",
+                        reply_markup=inline_group_detail(
+                            cid, await groups.get_admin_only_replies(cid)
+                        ),
+                        parse_mode=None,
+                    )
+                except TelegramBadRequest:
+                    await bot.send_message(
+                        admin_id,
+                        f"Guruh xotirasi tozalandi: {cid}",
+                        parse_mode=None,
+                    )
+            return
+
+        if d.startswith("adm:grm:"):
+            await ack()
+            tok = d[8:]
+            try:
+                _ = token_to_chat_id(tok)
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            await _admin_safe_edit(
+                query,
+                "Guruhni whitelistdan olib tashlashni tasdiqlaysizmi?",
+                inline_group_remove_confirm(tok),
+            )
+            return
+
+        if d.startswith("adm:grmy:"):
+            await ack("Olib tashlandi")
+            tok = d[9:]
+            try:
+                cid = token_to_chat_id(tok)
+            except Exception:
+                await query.answer("Xato", show_alert=True)
+                return
+            await groups.disallow(cid)
+            if query.message:
+                try:
+                    await query.message.edit_text(
+                        f"Guruh {cid} whitelistdan olib tashlandi.",
+                        reply_markup=build_groups_list_keyboard([], page=0),
+                        parse_mode=None,
+                    )
+                except TelegramBadRequest:
+                    pass
+            await bot.send_message(
+                admin_id,
+                f"Guruh {cid} whitelistdan olib tashlandi.",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+
+        await ack("Noma'lum")
+
+    @dp.message(CommandStart(), _PRIVATE, is_admin)
+    async def cmd_start_private(message: Message) -> None:
+        intro = (
+            f"Salom, men Luna — {admin_display} bilan shaxsiy chatda ishlayman.\n\n"
+            "Boshqaruv: pastdagi tugmalar.\n"
+            "Guruhda boshqalar menga reply yoki @username bilan yozadi.\n\n"
+            "MarkdownV2 javoblar guruhdan ham ishlashi mumkin."
         )
-        await message.reply(_md(out))
+        await message.answer(
+            intro, reply_markup=admin_reply_keyboard(), parse_mode=None
+        )
+
+    @dp.message(
+        _PRIVATE,
+        is_admin,
+        F.text.regexp(r"^/(?!start\b)"),
+    )
+    async def admin_slash_redirect(message: Message) -> None:
+        await message.answer(
+            "Slash-buyruqlar o'chirilgan. Holat, sozlamalar va boshqalar uchun "
+            "pastdagi tugmalardan foydalaning.",
+            reply_markup=admin_reply_keyboard(),
+            parse_mode=None,
+        )
+
+    @dp.message(_PRIVATE, is_admin, F.text.in_(ADMIN_DM_BUTTON_TEXTS))
+    async def admin_dm_buttons(message: Message) -> None:
+        t = (message.text or "").strip()
+        if t == BTN_STATUS:
+            st = await store.refresh_expiry()
+            await message.answer(format_status(st), reply_markup=admin_reply_keyboard(), parse_mode=None)
+            return
+        if t == BTN_SETTINGS:
+            st = await store.refresh_expiry()
+            body = (
+                "Sozlamalar (.env):\n"
+                f"• Holat: {format_status(st)}\n"
+                "• LUNA_TIMEZONE — vaqt zonasi\n"
+                "• QWEN_MODEL / kalit — LLM\n"
+                "• MONGO_URL — xotira va ish vaqti\n"
+                "• ADMIN_ID — administrator\n"
+                "• QWEN_REACTION_MODEL — ixtiyoriy"
+            )
+            await message.answer(body, reply_markup=admin_reply_keyboard(), parse_mode=None)
+            return
+        if t == BTN_DM_MEMORY:
+            await message.answer(
+                "Shaxsiy suhbat xotirasini tozalashni tasdiqlaysizmi?",
+                reply_markup=inline_dm_memory_confirm(),
+                parse_mode=None,
+            )
+            return
+        if t == BTN_GROUPS:
+            rows_raw = await groups.list_all()
+            pairs: list[tuple[int, str]] = []
+            for r in rows_raw:
+                cid = int(r["_id"])
+                title = str(cid)
+                try:
+                    ch = await message.bot.get_chat(cid)
+                    title = (ch.title or str(cid))[:80]
+                except Exception:
+                    pass
+                pairs.append((cid, title))
+            pairs.sort(key=lambda x: x[1].lower())
+            await message.answer(
+                "👥 Ruxsatli guruhlar. Tanlang:",
+                reply_markup=build_groups_list_keyboard(pairs, page=0),
+                parse_mode=None,
+            )
+            return
+        if t == BTN_SCHEDULE:
+            await message.answer(
+                "📅 Faollik rejimi:",
+                reply_markup=inline_schedule_menu(),
+                parse_mode=None,
+            )
+            return
+        if t == BTN_HELP:
+            await message.answer(
+                build_admin_commands_panel_plain(admin_display),
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+        if t == BTN_HOME:
+            await message.answer(
+                "Boshqaruv menyusi. Savol yoki topshiriq uchun oddiy matn yuboring.",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+
+    @dp.message(_PRIVATE, is_admin, F.forward_from_chat.as_("fwd_chat"))
+    async def admin_forward_group_whitelist(
+        message: Message, fwd_chat: Chat, bot: Bot
+    ) -> None:
+        if fwd_chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+            await message.answer(
+                "Faqat guruh yoki superguruh xabarini forward qiling.",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
+            return
+        await groups.allow(fwd_chat.id, admin_id)
+        await message.answer(
+            f"Guruh qo'shildi va whitelistga yozildi: {fwd_chat.title or fwd_chat.id}\n"
+            f"ID: {fwd_chat.id}",
+            reply_markup=admin_reply_keyboard(),
+            parse_mode=None,
+        )
+
+    @dp.message(_PRIVATE, IsNotAdmin(admin_id))
+    async def private_non_admin_denied(message: Message) -> None:
+        await message.answer(
+            "Kechirasiz, bu bot bilan shaxsiy chatda faqat administrator ishlashi mumkin. "
+            "Sizda ruxsat yo'q.",
+            parse_mode=None,
+        )
 
     async def _luna_conversation(
         message: Message,
@@ -529,10 +959,12 @@ async def amain() -> None:
                 message.message_id,
                 user_text=base,
                 reply_text=out,
+                react_client=qwen_client,
+                react_model=qwen_model,
             )
         )
 
-    @dp.message(_GROUP, GroupLunaConversation(admin_id))
+    @dp.message(_GROUP, GroupLunaConversation(admin_id, groups))
     async def group_luna_chat(message: Message, bot: Bot) -> None:
         await _luna_conversation(message, bot, apply_group_social_gate=True)
 
@@ -544,7 +976,12 @@ async def amain() -> None:
     )
     async def private_admin_text(message: Message, bot: Bot) -> None:
         if message.text and looks_like_command(message.text):
-            await message.answer(_md("Noma'lum buyruq. /help yoki /status"))
+            await message.answer(
+                "Slash-buyruqlar o'chirilgan. Boshqaruv uchun pastdagi tugmalardan "
+                "foydalaning (🏠 Boshqaruv, 📊 Holat, …).",
+                reply_markup=admin_reply_keyboard(),
+                parse_mode=None,
+            )
             return
         await _luna_conversation(message, bot)
 

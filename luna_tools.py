@@ -9,7 +9,9 @@ import logging
 import random
 import re
 from io import BytesIO
-from typing import TYPE_CHECKING
+import json
+import os
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -17,6 +19,8 @@ import aiohttp
 if TYPE_CHECKING:
     from aiogram import Bot
     from aiogram.types import Document, Message
+
+from luna_prompts import REACTION_EMOJI_SYSTEM
 
 log = logging.getLogger(__name__)
 
@@ -110,7 +114,7 @@ _REACTION_POOL: tuple[str, ...] = tuple(
     e for e in SMART_REACTION_POOL if e in SUPPORTED_REACTIONS
 ) or ("👍",)
 
-_REACT_PROBABILITY = 0.20
+_REACT_PROBABILITY = 0.40
 
 _PRAISE = re.compile(
     r"(?i)(rahmat|zo['\u2019]?r|ajoyib|super|chiroyli|yaxshi|perfect|great|love)",
@@ -136,6 +140,64 @@ def user_message_suggests_positive_react(user_text: str) -> bool:
     if _PRAISE.search(u) or _POSITIVE_SOCIAL.search(u):
         return True
     return False
+
+
+def _emoji_list_for_prompt() -> str:
+    return " ".join(sorted(SUPPORTED_REACTIONS))
+
+
+def _extract_reaction_json(raw: str) -> dict[str, Any]:
+    t = (raw or "").strip()
+    if "```" in t:
+        m = re.search(r"```(?:json)?\s*([\s\S]*?)```", t, re.I)
+        if m:
+            t = m.group(1).strip()
+    return json.loads(t)
+
+
+async def choose_contextual_reaction_emoji(
+    client: Any,
+    model: str,
+    user_text: str,
+    reply_text: str,
+) -> str | None:
+    """Qwen: foydalanuvchi + javob bo'yicha bitta ruxsat etilgan emoji."""
+    mdl = os.environ.get("QWEN_REACTION_MODEL") or model
+    u = (user_text or "").strip()[:2400]
+    r = (reply_text or "").strip()[:2400]
+    if len(u) < 1 and len(r) < 1:
+        return None
+    system = REACTION_EMOJI_SYSTEM.format(emoji_list=_emoji_list_for_prompt())
+    loop = asyncio.get_running_loop()
+
+    def _call() -> str:
+        resp = client.chat.completions.create(
+            model=mdl,
+            messages=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": f"User message:\n{u}\n\nBot reply:\n{r}",
+                },
+            ],
+            max_tokens=40,
+            temperature=0.25,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    try:
+        raw = await loop.run_in_executor(None, _call)
+        data = _extract_reaction_json(raw)
+        em = data.get("emoji")
+        if not isinstance(em, str):
+            return None
+        em = em.replace("️", "").strip()
+        if em in SUPPORTED_REACTIONS:
+            return em
+        return None
+    except Exception as e:
+        log.debug("Reaksiya LLM: %s", e)
+        return None
 
 
 def _pick_reaction_emoji(user_text: str, reply_text: str) -> str:
@@ -174,17 +236,25 @@ async def maybe_react_to_user_message(
     user_text: str,
     reply_text: str,
     force_positive_react: bool = False,
+    react_client: Any | None = None,
+    react_model: str | None = None,
 ) -> None:
     """
     Ijobiy / minnatdorlik: majburiy iliq hovuzdan tasodifiy.
-    Boshqa holat: ~20% ehtimollik.
+    Boshqa holat: ~40% ehtimollik; emoji kontekst uchun LLM (xato bo'lsa regex+tasodifiy).
     """
     if force_positive_react or user_message_suggests_positive_react(user_text):
         await react_positive_warm_random(bot, chat_id, message_id)
         return
     if random.random() > _REACT_PROBABILITY:
         return
-    emoji = _pick_reaction_emoji(user_text, reply_text)
+    emoji: str | None = None
+    if react_client is not None and react_model:
+        emoji = await choose_contextual_reaction_emoji(
+            react_client, react_model, user_text, reply_text
+        )
+    if not emoji:
+        emoji = _pick_reaction_emoji(user_text, reply_text)
     await react_to_user_message(bot, chat_id, message_id, emoji)
 
 

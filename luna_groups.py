@@ -71,6 +71,40 @@ class AllowedGroupsStore:
             async with self._lock:
                 self._local.add(chat_id)
 
+    async def get_admin_only_replies(self, chat_id: int) -> bool:
+        """Guruhda yoqilgan bo'lsa, Luna faqat .env adminiga javob beradi."""
+        if self._db is None:
+            async with self._lock:
+                if chat_id not in self._local:
+                    return False
+                return bool(self._local_meta.get(chat_id, {}).get("admin_only_replies"))
+        try:
+            doc = await self._db[self._coll].find_one(
+                {"_id": chat_id}, {"admin_only_replies": 1}
+            )
+            return bool(doc and doc.get("admin_only_replies"))
+        except Exception as e:
+            log.warning("admin_only_replies o'qilmadi: %s", e)
+            return False
+
+    async def set_admin_only_replies(self, chat_id: int, enabled: bool) -> bool:
+        """Faqat whitelistdagi guruh uchun. Muvaffaqiyat: True."""
+        if self._db is None:
+            async with self._lock:
+                if chat_id not in self._local:
+                    return False
+                self._local_meta.setdefault(chat_id, {})["admin_only_replies"] = enabled
+                return True
+        try:
+            res = await self._db[self._coll].update_one(
+                {"_id": chat_id},
+                {"$set": {"admin_only_replies": enabled}},
+            )
+            return bool(res.matched_count)
+        except Exception as e:
+            log.warning("admin_only_replies yozilmadi: %s", e)
+            return False
+
     async def disallow(self, chat_id: int) -> None:
         if self._db is None:
             async with self._lock:
@@ -96,8 +130,11 @@ class AllowedGroupsStore:
                         "allowed_by": None,
                     }
                     meta = self._local_meta.get(cid)
-                    if meta and meta.get("note"):
-                        row["note"] = meta["note"]
+                    if meta:
+                        if meta.get("note"):
+                            row["note"] = meta["note"]
+                        if meta.get("admin_only_replies"):
+                            row["admin_only_replies"] = True
                     out.append(row)
                 return out
         try:

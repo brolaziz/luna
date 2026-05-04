@@ -18,6 +18,8 @@ _HELP = (
     "• luna_whitelist add <chat_id> — whitelistga qo'shish\n"
     "• luna_whitelist remove <chat_id> — whitelistdan olib tashlash\n"
     "• luna_whitelist note <chat_id> <matn> — yozuvni yangilash (edit)\n"
+    "• luna_whitelist admin_only on <chat_id> — guruhdan faqat sizga javob\n"
+    "• luna_whitelist admin_only off <chat_id> — hammaga (reply/mention qoidasi)\n"
 )
 
 
@@ -78,7 +80,9 @@ async def execute_luna_whitelist(
             at = r.get("allowed_at")
             at_s = at.isoformat()[:19] if hasattr(at, "isoformat") else str(at or "")
             extra = f" | izoh: {note}" if note else ""
-            lines.append(f"• {cid} — {title}{extra}\n  (allowed_at: {at_s})")
+            ao = bool(r.get("admin_only_replies"))
+            ao_s = " | faqat-admin: yoq" if ao else ""
+            lines.append(f"• {cid} — {title}{extra}{ao_s}\n  (allowed_at: {at_s})")
         return "\n".join(lines)
 
     if cmd == "add":
@@ -112,5 +116,28 @@ async def execute_luna_whitelist(
         if not ok:
             return f"{cid} whitelistda topilmadi — avval add qiling."
         return f"Yangilandi: {cid}\nIzoh: {note[:500]}"
+
+    if cmd in ("admin_only", "adminonly", "faqat_admin"):
+        if len(argv) < 3:
+            return (
+                "Foydalanish: luna_whitelist admin_only on|off <chat_id>\n"
+                "on: guruhdan faqat siz yozganingizda javob beradi (boshqalar emas).\n"
+                "off: avvalgidek — reply yoki @mention bilan hammaga."
+            )
+        sub = (argv[1] or "").lower()
+        cid = _parse_chat_id(argv[2])
+        if cid is None:
+            return "chat_id butun son bo'lishi kerak."
+        if sub in ("on", "1", "true", "yes", "yoq", "yoqish"):
+            ok = await groups.set_admin_only_replies(cid, True)
+        elif sub in ("off", "0", "false", "no", "o'chir", "ochirish"):
+            ok = await groups.set_admin_only_replies(cid, False)
+        else:
+            return "Ikkinchi so'z: on yoki off bo'lishi kerak."
+        if not ok:
+            return f"{cid} whitelistda topilmadi — avval luna_whitelist add qiling."
+        if sub in ("on", "1", "true", "yes", "yoq", "yoqish"):
+            return f"✅ {cid}: guruhdan endi faqat sizga javob beraman (boshqalar emas)."
+        return f"✅ {cid}: admin-only o'chirildi — hammaga reply/mention bo'yicha ishlayman."
 
     return f"Noma'lum buyruq: {cmd}\n\n" + _HELP

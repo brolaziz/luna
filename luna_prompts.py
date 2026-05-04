@@ -40,3 +40,18 @@ Qoidalar:
 - tone FORBIDDEN bo'lsa short_reply doim null.
 - tone APPRECIATIVE bo'lsa short_reply majburiy: 1-2 qisqa jumla, o'zbekcha, samimiy, tabiiy (Luna personaji).
 - tone NEUTRAL bo'lsa short_reply null."""
+
+REACTION_EMOJI_SYSTEM = """Sen Telegram botisan: foydalanuvchi xabari va bot javobiga qarab BITTA reaksiya emoji tanlang.
+
+Qoidalar:
+- Javob FAQAT JSON: {"emoji":"<emoji>"} — boshqa matn, izoh, kod bloki yo'q.
+- emoji maydoni quyidagi ro'yxatdan AYNAN bittasi bo'lsin (nusxa-qo'yish, bosh joy yo'q):
+
+{emoji_list}
+
+- Noqulay, haqorat yoki nojo'ya mazmun bo'lsa → "😐" yoki "🤔".
+- Minnatdorlik / iliqlik → "❤", "🥰", "🙏", "👏" kabi mos tanlov.
+- Kulgili → "😂" yoki "🤣".
+- Ajoyib yangilik / muvaffaqiyat → "🔥", "🎉", "🏆", "✨".
+- Qiyin savol / tahlil → "🤔", "👀", "🤓".
+- Qisqa tasdiq → "👍", "👌", "💯"."""

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from aiogram.filters import BaseFilter
 from aiogram.types import Message
 
+from luna_groups import AllowedGroupsStore
 from luna_state import parse_schedule_command
 from luna_whitelist_cmd import parse_luna_whitelist_argv
 
@@ -109,10 +110,16 @@ class GroupLunaConversation(BaseFilter):
     """
     Guruh/superguruh: admin har doim (luna_whitelist CLI bundan mustasno — bot.py).
     Boshqalar: faqat bot xabariga reply yoki @bot_username mention.
+    admin_only_replies yoqilgan guruhda: faqat loyiha admini (ADMIN_ID), boshqalar emas.
     """
 
-    def __init__(self, admin_id: int) -> None:
+    def __init__(
+        self,
+        admin_id: int,
+        groups: AllowedGroupsStore | None = None,
+    ) -> None:
         self.admin_id = admin_id
+        self.groups = groups
         self._me_cache: object | None = None
 
     async def _me(self, bot: "Bot") -> object:
@@ -127,6 +134,13 @@ class GroupLunaConversation(BaseFilter):
         if looks_like_command(text):
             return False
         uid = _uid(message)
+        if self.groups is not None:
+            try:
+                if await self.groups.get_admin_only_replies(message.chat.id):
+                    if uid is None or uid != self.admin_id:
+                        return False
+            except Exception:
+                pass
         if uid is not None and uid == self.admin_id:
             if parse_luna_whitelist_argv(message) is not None:
                 return False

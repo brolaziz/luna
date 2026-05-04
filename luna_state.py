@@ -224,6 +224,20 @@ def check_working_hours(state: LunaState, now: datetime | None = None) -> bool:
     return now < state.active_until
 
 
+def schedule_preset_until(hh: int, mm: int, tz: ZoneInfo | None = None) -> datetime | None:
+    """Bugun yoki ertaga shu soatgacha (parse_schedule_command bilan bir xil mantiq)."""
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    tz = tz or _default_tz()
+    n = datetime.now(tz)
+    target_dt = datetime.combine(n.date(), time(hh, mm, tzinfo=tz))
+    if target_dt <= n:
+        target_dt = datetime.combine(
+            n.date() + timedelta(days=1), time(hh, mm, tzinfo=tz)
+        )
+    return target_dt
+
+
 def parse_schedule_command(text: str) -> tuple[str, Any] | None:
     t = (text or "").strip()
     if not t:
