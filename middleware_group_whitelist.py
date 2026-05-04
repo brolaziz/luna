@@ -19,12 +19,12 @@ _WAIT = "Admin tasdiqlashini kutyapman..."
 class GroupWhitelistMiddleware(BaseMiddleware):
     def __init__(
         self,
-        admin_id: int,
+        admin_ids: frozenset[int],
         groups_store: Any,
         *,
         wait_hint_tracker: Any | None = None,
     ) -> None:
-        self.admin_id = admin_id
+        self.admin_ids = admin_ids
         self.groups = groups_store
         self._wait_hints = wait_hint_tracker
 
@@ -42,7 +42,7 @@ class GroupWhitelistMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         uid = event.from_user.id if event.from_user else None
-        if uid == self.admin_id:
+        if uid is not None and uid in self.admin_ids:
             return await handler(event, data)
 
         allowed = await self.groups.is_allowed(chat.id)

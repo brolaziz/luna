@@ -35,11 +35,11 @@ _PROMPT_INJECTION = re.compile(
 
 
 class AdminIntentMiddleware(BaseMiddleware):
-    """Faqat ADMIN_ID matn/caption; slash buyruqlarni o'tkazib yuboradi."""
+    """Faqat admin(lar) matn/caption; slash buyruqlarni o'tkazib yuboradi."""
 
     def __init__(
         self,
-        admin_id: int,
+        admin_ids: frozenset[int],
         *,
         client: OpenAI,
         model: str,
@@ -49,7 +49,7 @@ class AdminIntentMiddleware(BaseMiddleware):
         db: Any | None,
         confidence_min: float = 0.42,
     ) -> None:
-        self.admin_id = admin_id
+        self.admin_ids = admin_ids
         self.client = client
         self.model = os.environ.get("QWEN_INTENT_MODEL") or model
         self.store = store
@@ -101,7 +101,7 @@ class AdminIntentMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         uid = event.from_user.id if event.from_user else None
-        if uid != self.admin_id:
+        if uid is None or uid not in self.admin_ids:
             return await handler(event, data)
 
         text = (event.text or event.caption or "").strip()
@@ -162,7 +162,7 @@ class AdminIntentMiddleware(BaseMiddleware):
                         self._md("Bu buyruq faqat guruh chatida ishlaydi.")
                     )
                 else:
-                    await self.groups.allow(chat_id, self.admin_id)
+                    await self.groups.allow(chat_id, uid)
                     await record_bot_state_intent(self.db, "ALLOW_GROUP", str(chat_id))
                     await event.answer(
                         self._md(

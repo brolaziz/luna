@@ -22,21 +22,21 @@ def _uid(message: Message) -> int | None:
 
 
 class IsAdmin(BaseFilter):
-    def __init__(self, admin_id: int) -> None:
-        self.admin_id = admin_id
+    def __init__(self, admin_ids: frozenset[int]) -> None:
+        self.admin_ids = admin_ids
 
     async def __call__(self, message: Message) -> bool:
         uid = _uid(message)
-        return uid is not None and uid == self.admin_id
+        return uid is not None and uid in self.admin_ids
 
 
 class IsNotAdmin(BaseFilter):
-    def __init__(self, admin_id: int) -> None:
-        self.admin_id = admin_id
+    def __init__(self, admin_ids: frozenset[int]) -> None:
+        self.admin_ids = admin_ids
 
     async def __call__(self, message: Message) -> bool:
         uid = _uid(message)
-        return uid is not None and uid != self.admin_id
+        return uid is not None and uid not in self.admin_ids
 
 
 def looks_like_command(text: str | None) -> bool:
@@ -109,16 +109,16 @@ def _bot_mentioned_in_body(
 class GroupLunaConversation(BaseFilter):
     """
     Guruh/superguruh: admin har doim (luna_whitelist CLI bundan mustasno — bot.py).
-    Boshqalar: faqat bot xabariga reply yoki @bot_username mention.
+    Boshqalar: bot xabariga reply, @bot_username mention yoki matnda «Luna»/«Lunam».
     admin_only_replies yoqilgan guruhda: faqat loyiha admini (ADMIN_ID), boshqalar emas.
     """
 
     def __init__(
         self,
-        admin_id: int,
+        admin_ids: frozenset[int],
         groups: AllowedGroupsStore | None = None,
     ) -> None:
-        self.admin_id = admin_id
+        self.admin_ids = admin_ids
         self.groups = groups
         self._me_cache: object | None = None
 
@@ -137,11 +137,11 @@ class GroupLunaConversation(BaseFilter):
         if self.groups is not None:
             try:
                 if await self.groups.get_admin_only_replies(message.chat.id):
-                    if uid is None or uid != self.admin_id:
+                    if uid is None or uid not in self.admin_ids:
                         return False
             except Exception:
                 pass
-        if uid is not None and uid == self.admin_id:
+        if uid is not None and uid in self.admin_ids:
             if parse_luna_whitelist_argv(message) is not None:
                 return False
             return True
@@ -164,17 +164,19 @@ class GroupLunaConversation(BaseFilter):
                 bot_username_lower=me_un,
             ):
                 return True
+        if luna_name_in_text(text) or luna_name_in_text(message.caption):
+            return True
         return False
 
 
 class ExcludeLunaWhitelistCliForAdminChat(BaseFilter):
     """Admin matnida luna_whitelist bo'lsa False (suhbat handleriga yo'naltirmaslik)."""
 
-    def __init__(self, admin_id: int) -> None:
-        self.admin_id = admin_id
+    def __init__(self, admin_ids: frozenset[int]) -> None:
+        self.admin_ids = admin_ids
 
     async def __call__(self, message: Message) -> bool:
-        if _uid(message) != self.admin_id:
+        if _uid(message) not in self.admin_ids:
             return True
         return parse_luna_whitelist_argv(message) is None
 
@@ -182,11 +184,11 @@ class ExcludeLunaWhitelistCliForAdminChat(BaseFilter):
 class IsAdminLunaWhitelistCli(BaseFilter):
     """Faqat admin va `luna_whitelist ...` matni."""
 
-    def __init__(self, admin_id: int) -> None:
-        self.admin_id = admin_id
+    def __init__(self, admin_ids: frozenset[int]) -> None:
+        self.admin_ids = admin_ids
 
     async def __call__(self, message: Message) -> bool:
-        if _uid(message) != self.admin_id:
+        if _uid(message) not in self.admin_ids:
             return False
         return parse_luna_whitelist_argv(message) is not None
 

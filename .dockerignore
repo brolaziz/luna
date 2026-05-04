@@ -2,3 +2,7 @@
 __pycache__
 *.pyc
 .git
+
+# Next.js — Docker imijida botga kerak emas; build kontekstini kichraytiradi
+luna-admin-web/node_modules
+luna-admin-web/.next

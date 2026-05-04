@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
+
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 
 from luna_prompt import LUNA_OFFICIAL_SELF_QUOTE
+
+
+def admin_webapp_url() -> str | None:
+    """
+    Telegram Web App faqat https URL bilan ishlaydi.
+    .env: LUNA_ADMIN_WEBAPP_URL=https://...
+    """
+    u = (os.environ.get("LUNA_ADMIN_WEBAPP_URL") or "").strip()
+    if u.startswith("https://"):
+        return u
+    return None
+
 
 # --- Shaxsiy chat tugmalari (matn bilan) ---
 BTN_HOME = "🏠 Boshqaruv"
@@ -74,13 +89,22 @@ def token_to_chat_id(token: str) -> int:
 
 
 def admin_reply_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
+    rows: list[list[KeyboardButton]] = []
+    web_url = admin_webapp_url()
+    if web_url:
+        rows.append(
+            [KeyboardButton(text="🌐 Web panel", web_app=WebAppInfo(url=web_url))]
+        )
+    rows.extend(
+        [
             [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_SETTINGS)],
             [KeyboardButton(text=BTN_DM_MEMORY), KeyboardButton(text=BTN_GROUPS)],
             [KeyboardButton(text=BTN_SCHEDULE), KeyboardButton(text=BTN_HELP)],
             [KeyboardButton(text=BTN_HOME)],
-        ],
+        ]
+    )
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
         resize_keyboard=True,
         selective=False,
         is_persistent=True,
@@ -239,10 +263,11 @@ def build_admin_commands_panel_plain(admin_display_name: str) -> str:
     return (
         f"{LUNA_OFFICIAL_SELF_QUOTE}\n\n"
         "Boshqaruv shaxsiy chatda pastdagi tugmalar bilan:\n"
-        "📊 Holat, ⚙️ Sozlamalar, 🧹 Shaxsiy xotira, 👥 Guruhlar, 📅 Faollik, ❓ Yordam.\n\n"
+        "📊 Holat, ⚙️ Sozlamalar, 🧹 Shaxsiy xotira, 👥 Guruhlar, 📅 Faollik, ❓ Yordam.\n"
+        "🌐 Web panel — agar .env da LUNA_ADMIN_WEBAPP_URL (https) bo'lsa, shu tugma orqali.\n\n"
         "👥 Guruhlar: whitelist, faqat sizga javob, guruh xotirasini tozalash.\n"
         "Guruhni qo'shish: guruhdan xabarni shu yerga forward qiling.\n\n"
-        "Guruhda boshqalar botga reply yoki @username bilan yozadi; "
+        "Guruhda boshqalar botga reply, @username yoki matnda «Luna» deb chaqirib yozadi; "
         "«Faqat menga» rejimida esa faqat siz yozsangiz javob beraman.\n\n"
         "🚀 Guruhdan «shu guruhda ishla» kabi tabiiy gaplar ham ishlashi mumkin.\n\n"
         f"{name}, yana savol bo'lsa yozing."

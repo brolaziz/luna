@@ -9,6 +9,7 @@ import html
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,11 +30,15 @@ from aiogram.types import (
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonWebApp,
     Message,
+    WebAppInfo,
 )
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from luna_admin_ids import read_admin_ids
+from luna_web_profile import get_dynamic_system_append
 from filters_access import (
     ExcludeLunaWhitelistCliForAdminChat,
     GroupLunaConversation,
@@ -55,6 +60,7 @@ from luna_admin_panel import (
     BTN_SETTINGS,
     BTN_STATUS,
     admin_reply_keyboard,
+    admin_webapp_url,
     build_admin_commands_panel_plain,
     build_groups_list_keyboard,
     help_dm_plain,
@@ -99,14 +105,6 @@ log = logging.getLogger(__name__)
 
 _PRIVATE = F.chat.type == ChatType.PRIVATE
 _GROUP = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
-
-
-def _read_admin_id() -> int:
-    raw = os.environ.get("ADMIN_ID") or os.environ.get("ADMIN_USER_ID")
-    if not raw or not str(raw).strip().lstrip("-").isdigit():
-        log.error(".env da ADMIN_ID yoki ADMIN_USER_ID kerak.")
-        raise SystemExit(1)
-    return int(raw)
 
 
 def _qwen_client() -> tuple[OpenAI, str]:
@@ -165,10 +163,10 @@ def _admin_mention_username() -> str:
 
 async def _notify_admin_forbidden(
     bot: Bot,
-    admin_id: int,
+    admin_ids: frozenset[int],
     message: Message,
 ) -> None:
-    """Guruhda taqiqlangan xabar haqida adminni shaxsiy xabar orqali xabardor qiladi."""
+    """Guruhda taqiqlangan xabar haqida admin(lar)ni shaxsiy xabar orqali xabardor qiladi."""
     un = _admin_mention_username()
     title = (message.chat.title or "").strip() or str(message.chat.id)
     who = "?"
@@ -178,10 +176,11 @@ async def _notify_admin_forbidden(
         else:
             who = (message.from_user.full_name or "?")[:80]
     text = f"@{un} — taqiqlangan xabar.\n📍 {title}\n👤 {who}"
-    try:
-        await bot.send_message(admin_id, text, disable_web_page_preview=True)
-    except Exception as e:
-        log.warning("Adminni taqiqlangan xabar haqida xabarlashib bo'lmadi: %s", e)
+    for aid in sorted(admin_ids):
+        try:
+            await bot.send_message(aid, text, disable_web_page_preview=True)
+        except Exception as e:
+            log.warning("Admin %s ga taqiqlangan xabar haqida yuborilmadi: %s", aid, e)
 
 
 async def ask_luna(
@@ -191,6 +190,7 @@ async def ask_luna(
     extra_context: str = "",
     *,
     history: list[dict[str, str]] | None = None,
+    dynamic_append: str = "",
 ) -> str:
     loop = asyncio.get_running_loop()
     block = (user_text or "").strip()
@@ -224,6 +224,10 @@ async def ask_luna(
             {"role": "system", "content": LUNA_IDENTITY_PERSONALITY_SYSTEM_APPEND}
         )
 
+    dyn = (dynamic_append or "").strip()
+    if dyn:
+        messages.append({"role": "system", "content": dyn[:6000]})
+
     messages.append({"role": "user", "content": block[:16000]})
 
     maxtok = int(os.environ.get("LUNA_MAX_REPLY_TOKENS", "640"))
@@ -248,7 +252,7 @@ async def amain() -> None:
     if not token:
         raise SystemExit("BOT_TOKEN .env da yo'q.")
 
-    admin_id = _read_admin_id()
+    admin_ids = read_admin_ids()
     admin_display = os.environ.get("LUNA_ADMIN_DISPLAY_NAME", "Abdulaziz")
 
     mongo_client, db = await init_mongodb()
@@ -263,22 +267,34 @@ async def amain() -> None:
     wait_hints = GroupWaitHintTracker()
     qwen_client, qwen_model = _qwen_client()
     log.info("[OK] QWEN API INITIALIZED")
-    log.info("[INFO] LUNA IS AWAKE (Admin: %s)", admin_display)
+    log.info(
+        "[INFO] LUNA IS AWAKE (admins: %s, display: %s)",
+        ",".join(str(x) for x in sorted(admin_ids)),
+        admin_display,
+    )
 
     bot = Bot(
         token=token,
         default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2),
     )
-    dp = Dispatcher()
-    is_admin = IsAdmin(admin_id)
 
-    dp.message.middleware(LunaGateMiddleware(admin_id, store))
+    async def dm_admins(text: str, **kwargs) -> None:
+        for aid in sorted(admin_ids):
+            try:
+                await bot.send_message(aid, text, **kwargs)
+            except Exception as e:
+                log.warning("Admin %s ga xabar yuborilmadi: %s", aid, e)
+
+    dp = Dispatcher()
+    is_admin = IsAdmin(admin_ids)
+
+    dp.message.middleware(LunaGateMiddleware(admin_ids, store))
     dp.message.middleware(
-        GroupWhitelistMiddleware(admin_id, groups, wait_hint_tracker=wait_hints)
+        GroupWhitelistMiddleware(admin_ids, groups, wait_hint_tracker=wait_hints)
     )
     dp.message.middleware(
         AdminIntentMiddleware(
-            admin_id,
+            admin_ids,
             client=qwen_client,
             model=qwen_model,
             store=store,
@@ -287,6 +303,48 @@ async def amain() -> None:
             db=db,
         )
     )
+
+    meta_coll = (
+        os.environ.get("MONGO_BOT_META_COLLECTION", "luna_bot_meta").strip()
+        or "luna_bot_meta"
+    )
+
+    @dp.startup()
+    async def _luna_on_startup() -> None:
+        async def beat() -> None:
+            while True:
+                await asyncio.sleep(30)
+                if db is None:
+                    continue
+                try:
+                    await db[meta_coll].update_one(
+                        {"_id": "singleton"},
+                        {"$set": {"last_seen_utc": datetime.now(timezone.utc)}},
+                        upsert=True,
+                    )
+                except Exception:
+                    pass
+
+        asyncio.create_task(beat())
+
+        web_url = admin_webapp_url()
+        if not web_url:
+            log.info(
+                "Web panel: LUNA_ADMIN_WEBAPP_URL (https://...) yo'q — "
+                "«Web panel» tugmasi chiqmaydi. BotFather → Bot → Domain."
+            )
+            return
+        menu_btn = MenuButtonWebApp(
+            text="🌐 Luna panel",
+            web_app=WebAppInfo(url=web_url),
+        )
+        for aid in sorted(admin_ids):
+            try:
+                await bot.set_chat_menu_button(chat_id=aid, menu_button=menu_btn)
+            except TelegramBadRequest as e:
+                log.warning("Chat menyusi WebApp (%s): %s", aid, e)
+            except Exception as e:
+                log.warning("Chat menyusi WebApp (%s): %s", aid, e)
 
     def _chat_member_status(member: object) -> str:
         st = getattr(member, "status", "")
@@ -351,8 +409,7 @@ async def amain() -> None:
             ]
         )
         try:
-            await bot.send_message(
-                admin_id,
+            await dm_admins(
                 safe_body,
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
@@ -362,7 +419,7 @@ async def amain() -> None:
 
     @dp.callback_query(F.data.startswith("luna_ap:") | F.data.startswith("luna_dn:"))
     async def on_group_approval_callback(callback: CallbackQuery, bot: Bot) -> None:
-        if callback.from_user is None or callback.from_user.id != admin_id:
+        if callback.from_user is None or callback.from_user.id not in admin_ids:
             await callback.answer(
                 "Faqat admin bu tugmachalarni ishlata oladi.",
                 show_alert=True,
@@ -379,7 +436,7 @@ async def amain() -> None:
             return
 
         if is_ap:
-            await groups.allow(chat_id, admin_id)
+            await groups.allow(chat_id, callback.from_user.id)
             wait_hints.reset_chat(chat_id)
             try:
                 await bot.send_message(
@@ -440,16 +497,17 @@ async def amain() -> None:
 
     @dp.callback_query(F.data == "adm:noop")
     async def admin_cb_noop(query: CallbackQuery) -> None:
-        if query.from_user is None or query.from_user.id != admin_id:
+        if query.from_user is None or query.from_user.id not in admin_ids:
             await query.answer("Ruxsat yo'q.", show_alert=True)
             return
         await query.answer()
 
     @dp.callback_query(F.data.startswith("adm:"), F.data != "adm:noop")
     async def on_admin_panel_cb(query: CallbackQuery, bot: Bot) -> None:
-        if query.from_user is None or query.from_user.id != admin_id:
+        if query.from_user is None or query.from_user.id not in admin_ids:
             await query.answer("Faqat administrator.", show_alert=True)
             return
+        uid = query.from_user.id
         d = (query.data or "").strip()
         tz_name = os.environ.get("LUNA_TIMEZONE", "Asia/Tashkent")
 
@@ -459,7 +517,7 @@ async def amain() -> None:
         if d == "adm:root":
             await ack()
             await bot.send_message(
-                admin_id,
+                uid,
                 "Boshqaruv: pastdagi tugmalar bilan davom eting.",
                 reply_markup=admin_reply_keyboard(),
                 disable_web_page_preview=True,
@@ -471,7 +529,7 @@ async def amain() -> None:
             await ack()
             st = await store.refresh_expiry()
             await bot.send_message(
-                admin_id,
+                uid,
                 format_status(st),
                 reply_markup=admin_reply_keyboard(),
                 parse_mode=None,
@@ -490,19 +548,19 @@ async def amain() -> None:
                 "• ADMIN_ID — sizning ID\n"
                 "• QWEN_REACTION_MODEL — ixtiyoriy"
             )
-            await bot.send_message(admin_id, body, reply_markup=admin_reply_keyboard(), parse_mode=None)
+            await bot.send_message(uid, body, reply_markup=admin_reply_keyboard(), parse_mode=None)
             return
 
         if d == "adm:hm":
             await ack()
             plain = help_dm_plain(admin_display)
-            await bot.send_message(admin_id, plain, reply_markup=admin_reply_keyboard(), parse_mode=None)
+            await bot.send_message(uid, plain, reply_markup=admin_reply_keyboard(), parse_mode=None)
             return
 
         if d == "adm:mcy":
             await ack("Tozalandi")
             ck = chat_memory_key(
-                getattr(ChatType.PRIVATE, "value", "private"), admin_id
+                getattr(ChatType.PRIVATE, "value", "private"), uid
             )
             await memory.clear_chat(ck)
             if query.message:
@@ -511,7 +569,7 @@ async def amain() -> None:
                 except TelegramBadRequest:
                     pass
             await bot.send_message(
-                admin_id,
+                uid,
                 "Shaxsiy chat xotirasi tozalandi.",
                 reply_markup=admin_reply_keyboard(),
                 parse_mode=None,
@@ -532,7 +590,7 @@ async def amain() -> None:
             if d == "adm:sc:o":
                 await store.activate_open_ended()
                 await bot.send_message(
-                    admin_id,
+                    uid,
                     "Cheksiz faollik yoqildi.",
                     reply_markup=admin_reply_keyboard(),
                     parse_mode=None,
@@ -541,7 +599,7 @@ async def amain() -> None:
             if d == "adm:sc:d":
                 await store.deactivate()
                 await bot.send_message(
-                    admin_id,
+                    uid,
                     "Luna nofaol holatga o'tkazildi.",
                     reply_markup=admin_reply_keyboard(),
                     parse_mode=None,
@@ -554,19 +612,19 @@ async def amain() -> None:
                     until = schedule_preset_until(hh, mm)
                     if until is None:
                         await bot.send_message(
-                            admin_id, "Vaqt noto'g'ri.", parse_mode=None
+                            uid, "Vaqt noto'g'ri.", parse_mode=None
                         )
                         return
                     await store.set_window_until(until)
                     local = until.astimezone(ZoneInfo(tz_name))
                     await bot.send_message(
-                        admin_id,
+                        uid,
                         f"Faollik {local.strftime('%Y-%m-%d %H:%M')} gacha belgilandi.",
                         reply_markup=admin_reply_keyboard(),
                         parse_mode=None,
                     )
                     return
-            await bot.send_message(admin_id, "Noma'lum jadval amali.", parse_mode=None)
+            await bot.send_message(uid, "Noma'lum jadval amali.", parse_mode=None)
             return
 
         if d.startswith("adm:gl:"):
@@ -598,7 +656,7 @@ async def amain() -> None:
         if d == "adm:gfw":
             await ack()
             await bot.send_message(
-                admin_id,
+                uid,
                 "Guruhni whitelistga qo'shish: guruhdan istalgan xabarni shu yerga "
                 "forward qiling (yoki guruhda «shu guruhda ishla» deb yozing).",
                 reply_markup=admin_reply_keyboard(),
@@ -640,7 +698,7 @@ async def amain() -> None:
             ok = await groups.set_admin_only_replies(cid, True)
             if not ok:
                 await bot.send_message(
-                    admin_id, "Guruh topilmadi.", parse_mode=None
+                    uid, "Guruh topilmadi.", parse_mode=None
                 )
                 return
             ao = True
@@ -666,7 +724,7 @@ async def amain() -> None:
             ok = await groups.set_admin_only_replies(cid, False)
             if not ok:
                 await bot.send_message(
-                    admin_id, "Guruh topilmadi.", parse_mode=None
+                    uid, "Guruh topilmadi.", parse_mode=None
                 )
                 return
             ao = False
@@ -722,7 +780,7 @@ async def amain() -> None:
                     )
                 except TelegramBadRequest:
                     await bot.send_message(
-                        admin_id,
+                        uid,
                         f"Guruh xotirasi tozalandi: {cid}",
                         parse_mode=None,
                     )
@@ -762,7 +820,7 @@ async def amain() -> None:
                 except TelegramBadRequest:
                     pass
             await bot.send_message(
-                admin_id,
+                uid,
                 f"Guruh {cid} whitelistdan olib tashlandi.",
                 reply_markup=admin_reply_keyboard(),
                 parse_mode=None,
@@ -773,10 +831,17 @@ async def amain() -> None:
 
     @dp.message(CommandStart(), _PRIVATE, is_admin)
     async def cmd_start_private(message: Message) -> None:
+        web_hint = ""
+        if admin_webapp_url():
+            web_hint = (
+                "Web panel: xabar yozish qatoridagi 📎 yonidagi menyuda «🌐 Luna panel» "
+                "yoki pastdagi «🌐 Web panel» tugmasi.\n\n"
+            )
         intro = (
             f"Salom, men Luna — {admin_display} bilan shaxsiy chatda ishlayman.\n\n"
+            f"{web_hint}"
             "Boshqaruv: pastdagi tugmalar.\n"
-            "Guruhda boshqalar menga reply yoki @username bilan yozadi.\n\n"
+            "Guruhda boshqalar menga reply, @username yoki matnda «Luna» deb chaqirib yozadi.\n\n"
             "MarkdownV2 javoblar guruhdan ham ishlashi mumkin."
         )
         await message.answer(
@@ -875,7 +940,7 @@ async def amain() -> None:
                 parse_mode=None,
             )
             return
-        await groups.allow(fwd_chat.id, admin_id)
+        await groups.allow(fwd_chat.id, message.from_user.id)
         await message.answer(
             f"Guruh qo'shildi va whitelistga yozildi: {fwd_chat.title or fwd_chat.id}\n"
             f"ID: {fwd_chat.id}",
@@ -883,7 +948,7 @@ async def amain() -> None:
             parse_mode=None,
         )
 
-    @dp.message(_PRIVATE, IsNotAdmin(admin_id))
+    @dp.message(_PRIVATE, IsNotAdmin(admin_ids))
     async def private_non_admin_denied(message: Message) -> None:
         await message.answer(
             "Kechirasiz, bu bot bilan shaxsiy chatda faqat administrator ishlashi mumkin. "
@@ -911,7 +976,7 @@ async def amain() -> None:
         if (
             apply_group_social_gate
             and uid is not None
-            and uid != admin_id
+            and uid not in admin_ids
         ):
             try:
                 tone, warm_reply = await analyze_group_social(
@@ -922,7 +987,7 @@ async def amain() -> None:
                 tone, warm_reply = "NEUTRAL", None
 
             if tone == "FORBIDDEN":
-                await _notify_admin_forbidden(bot, admin_id, message)
+                await _notify_admin_forbidden(bot, admin_ids, message)
                 return
 
             if tone == "APPRECIATIVE" and warm_reply:
@@ -935,6 +1000,7 @@ async def amain() -> None:
                 return
 
         try:
+            dyn = await get_dynamic_system_append(db)
             extra, _had_err = await build_extra_context(bot, message)
             hist = await memory.get_recent_for_llm(ck)
             reply = await ask_luna(
@@ -943,6 +1009,7 @@ async def amain() -> None:
                 base,
                 extra_context=extra,
                 history=hist,
+                dynamic_append=dyn,
             )
         except Exception as e:
             log.exception("Luna suhbat xatosi")
@@ -964,14 +1031,14 @@ async def amain() -> None:
             )
         )
 
-    @dp.message(_GROUP, GroupLunaConversation(admin_id, groups))
+    @dp.message(_GROUP, GroupLunaConversation(admin_ids, groups))
     async def group_luna_chat(message: Message, bot: Bot) -> None:
         await _luna_conversation(message, bot, apply_group_social_gate=True)
 
     @dp.message(
         _PRIVATE,
         is_admin,
-        ExcludeLunaWhitelistCliForAdminChat(admin_id),
+        ExcludeLunaWhitelistCliForAdminChat(admin_ids),
         F.text | F.caption | F.document,
     )
     async def private_admin_text(message: Message, bot: Bot) -> None:

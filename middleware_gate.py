@@ -13,8 +13,8 @@ from luna_state import LunaStateStore, check_working_hours
 log = logging.getLogger(__name__)
 
 
-def _is_admin(uid: int | None, admin_id: int) -> bool:
-    return uid is not None and uid == admin_id
+def _is_admin(uid: int | None, admin_ids: frozenset[int]) -> bool:
+    return uid is not None and uid in admin_ids
 
 
 class LunaGateMiddleware(BaseMiddleware):
@@ -24,8 +24,8 @@ class LunaGateMiddleware(BaseMiddleware):
     data['luna_state'], data['luna_working']
     """
 
-    def __init__(self, admin_id: int, store: LunaStateStore) -> None:
-        self.admin_id = admin_id
+    def __init__(self, admin_ids: frozenset[int], store: LunaStateStore) -> None:
+        self.admin_ids = admin_ids
         self.store = store
 
     async def __call__(
@@ -43,7 +43,7 @@ class LunaGateMiddleware(BaseMiddleware):
         data["luna_working"] = working
 
         uid = event.from_user.id if event.from_user else None
-        if _is_admin(uid, self.admin_id):
+        if _is_admin(uid, self.admin_ids):
             return await handler(event, data)
 
         if not working:
